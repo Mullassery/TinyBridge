@@ -302,7 +302,7 @@ cask "tinybridge" do
   
   name "TinyBridge"
   desc "Linux development substrate for macOS"
-  homepage "https://github.com/Mullassery/tinybridge"
+  homepage "https://github.com/Mullassery/TinyBridge"
   
   app "TinyBridge.app"
   

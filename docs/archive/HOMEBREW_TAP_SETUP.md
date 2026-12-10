@@ -42,9 +42,9 @@ homebrew-tinybridge/
 ```ruby
 # frozen_string_literal: true
 
-class Tinybridge < Formula
+class TinyBridge < Formula
   desc "Run Linux environments on macOS with zero configuration"
-  homepage "https://github.com/Mullassery/tinybridge"
+  homepage "https://github.com/Mullassery/TinyBridge"
   url "../tinybridge/releases/download/v0.4.0/tinybridge-0.4.0-x86_64-apple-darwin.tar.gz"
   sha256 "REPLACE_WITH_ACTUAL_SHA256"
   license "Apache-2.0"
@@ -78,7 +78,7 @@ end
 
 class Tinybridged < Formula
   desc "TinyBridge daemon - Linux environment manager"
-  homepage "https://github.com/Mullassery/tinybridge"
+  homepage "https://github.com/Mullassery/TinyBridge"
   url "../tinybridge/releases/download/v0.4.0/tinybridged-0.4.0-x86_64-apple-darwin.tar.gz"
   sha256 "REPLACE_WITH_ACTUAL_SHA256"
   license "Apache-2.0"
@@ -123,7 +123,7 @@ end
 
 class TinybridgeApp < Formula
   desc "TinyBridge menu bar app for macOS"
-  homepage "https://github.com/Mullassery/tinybridge"
+  homepage "https://github.com/Mullassery/TinyBridge"
   url "../tinybridge/releases/download/v0.4.0/TinyBridge-0.4.0.dmg"
   sha256 "REPLACE_WITH_ACTUAL_SHA256"
   license "Apache-2.0"

@@ -1,6 +1,6 @@
 # Production Readiness Assessment: tinybridge
 
-**Repository:** /Users/georgimullassery/Desktop/Projects/tinybridge
+**Repository:** https://github.com/Mullassery/TinyBridge
 **Assessment Date:** 2026-10-27T06:21:28Z
 **Assessment Type:** Read-only audit (no source code modifications)
 

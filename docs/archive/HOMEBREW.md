@@ -33,7 +33,7 @@ cask "tinybridge" do
   url "../tinybridge/releases/download/v#{version}/tinybridge.dmg"
   name "TinyBridge"
   desc "Native macOS Linux development substrate"
-  homepage "https://github.com/Mullassery/tinybridge"
+  homepage "https://github.com/Mullassery/TinyBridge"
 
   app "TinyBridge.app"
   binary "#{appdir}/TinyBridge.app/Contents/MacOS/tinybridge"

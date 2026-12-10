@@ -26,7 +26,7 @@ impl RecoverySuggestion {
             "Wait a few seconds".to_string(),
             "Restart the daemon: tinybridge daemon start".to_string(),
         ])
-        .with_docs_link("https://github.com/Mullassery/tinybridge/docs/daemon".to_string())
+        .with_docs_link("https://github.com/Mullassery/TinyBridge/docs/daemon".to_string())
     }
 
     pub fn increase_memory(required_mb: u32) -> Self {
@@ -35,7 +35,7 @@ impl RecoverySuggestion {
             "Use: tinybridge config set memory {}".to_string(),
             "Restart the VM: tinybridge restart".to_string(),
         ])
-        .with_docs_link("https://github.com/Mullassery/tinybridge/docs/memory".to_string())
+        .with_docs_link("https://github.com/Mullassery/TinyBridge/docs/memory".to_string())
     }
 
     pub fn check_disk_space(required_gb: u32) -> Self {
@@ -85,7 +85,7 @@ impl RecoverySuggestion {
         Self::new(vec![
             "This error requires manual intervention".to_string(),
             "Check the logs: tinybridge logs --follow".to_string(),
-            "Report on GitHub: https://github.com/Mullassery/tinybridge/issues".to_string(),
+            "Report on GitHub: https://github.com/Mullassery/TinyBridge/issues".to_string(),
         ])
     }
 }
