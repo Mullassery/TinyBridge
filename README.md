@@ -6,9 +6,17 @@
 
 A macOS-native Linux VM runtime built on Apple's Virtualization.framework.
 
-[![CI](../TinyBridge/actions/workflows/ci.yml/badge.svg)](../TinyBridge/actions/workflows/ci.yml)
-[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+<!-- badges:start -->
+[![License](https://img.shields.io/github/license/Mullassery/TinyBridge)](https://github.com/Mullassery/TinyBridge/blob/main/LICENSE)
+
+[![CI](https://github.com/Mullassery/TinyBridge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Mullassery/TinyBridge/actions/workflows/ci.yml)
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey.svg)](#project-status)
+
+[![GitHub Stars](https://img.shields.io/github/stars/Mullassery/TinyBridge?style=social)](https://github.com/Mullassery/TinyBridge/stargazers)
+[![GitHub Forks](https://img.shields.io/github/forks/Mullassery/TinyBridge?style=social)](https://github.com/Mullassery/TinyBridge/forks)
+[![Last Commit](https://img.shields.io/github/last-commit/Mullassery/TinyBridge)](https://github.com/Mullassery/TinyBridge/commits/main)
+[![Open Issues](https://img.shields.io/github/issues/Mullassery/TinyBridge)](https://github.com/Mullassery/TinyBridge/issues)
+<!-- badges:end -->
 
 ## What it is
 
