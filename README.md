@@ -59,6 +59,20 @@ TinyBridge is a real Linux virtual machine runtime for macOS: a genuine Rust →
 
 `v0.8.0` (workspace), active and honest: CI is green (`cargo build --workspace`, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`); `cargo test --workspace --exclude tinybridge-daemon` passes 408/408 and `cargo test -p tinybridge-daemon` passes 194/194. The macOS backend has been verified to boot a real guest to a working cloud-init login; see `docs/internal/ROADMAP_HONEST.md` and the root-level status notes in [docs/README.md](docs/README.md) for the full, unfiltered picture. No backward-compatibility or API-stability guarantees yet — it is a single-maintainer substrate, not a released platform.
 
+## What is tested
+
+**Well**: automated tests run the real code, including failures, against the real database or service it needs. **Partly**: only some paths are tested, or a local stand-in replaces the outside service. **No**: no automated test runs it. Try anything not marked **Well** with your own setup before you rely on it.
+
+| Area | Tested | How | Not tested |
+|---|---|---|---|
+| Commands, settings, state, templates | **Well** | 632 Rust tests | No known gap |
+| Background service | **Partly** | Rust tests with a stand-in for the virtual machine | Long use, many machines |
+| Snapshots, DNS, port forwarding, devices | **Partly** | Rust tests of the logic | With a running machine |
+| Starting a real Linux machine | **No** | One test, which is always skipped: it needs a signed program and system images | Start, sign in, stop |
+| Linux and Windows | **No** | No test | They do not work |
+
+Last checked: 2026-12-23.
+
 ## Installation
 
 Building from source is the only currently working install path:
