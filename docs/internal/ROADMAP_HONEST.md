@@ -76,7 +76,7 @@ concrete follow-up punch list.
   transcript.
 - Host→guest SSH/TCP: blocked on a one-time macOS "Local Network" permission grant, not a
   code bug (README, "Remaining known gap").
-- Homebrew distribution: tap is private, `tinybridge-vmhost` in the release tarball has no
+- Homebrew distribution: the tap is public; `tinybridge-vmhost` in the release tarball has no
   `LC_RPATH` (README, "Installing" / "Known debt", issues #1/#2).
 - Two CLI `TODO`s (verified still present, unchanged from README's own count):
   `crates/tinybridge-cli/src/commands/logs.rs:46` and
