@@ -9,6 +9,32 @@ lists are fabricated for the historical tags. See `git log <tag>..<tag>` or
 [GitHub Releases](../TinyBridge/releases) for the real commit
 history of each version.
 
+## [Unreleased]
+
+### Fixed
+- The generated SSH config quotes key paths. The unquoted space in "Application Support"
+  made `ssh` reject the whole config, breaking every `ssh` command on the machine. The
+  `Include` line now goes at the top of `~/.ssh/config`. Existing files are repaired when
+  the daemon starts.
+- Each environment has its own disk, copied from the base `disk.raw`. Previously all VMs
+  wrote to the same image, which could corrupt it.
+- `tinybridge down` asks the guest to shut down, and cuts the power only if it hasn't
+  after 20 seconds (longer if the VM has only just booted). Previously it always cut the power.
+- The guest's console is attached and saved to `console.log` beside its disk. Without it,
+  Ubuntu guests never responded to a shutdown request.
+- An environment can be stopped and started repeatedly, and no VM process is left behind
+  by a stop, a failed start or a crashed daemon.
+- The daemon exits on Ctrl-C and SIGTERM after shutting its VMs down. A second signal
+  powers them off immediately.
+
+### Changed
+- Boot assets moved from `~/Library/Caches`, which macOS may empty, to
+  `~/Library/Application Support/TinyBridge/assets`. Existing files are moved on start.
+- Clipboard sync is off unless `TINYBRIDGE_CLIPBOARD_SYNC=1` is set for the daemon, and
+  only ever connects to the guest's own address.
+- Environment names are limited to letters, digits, `-`, `_` and `.` (63 characters), and
+  can't differ from another only by case.
+
 ## [0.8.0] - 2026-10-19
 
 ### Added

@@ -25,3 +25,6 @@ tracing         = { workspace = true }
 # an unknown feature; enabling either does nothing yet.
 otel = []
 metrics = []
+
+[dev-dependencies]
+tempfile = { workspace = true }

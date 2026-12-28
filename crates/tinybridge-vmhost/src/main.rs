@@ -12,6 +12,7 @@ struct VmhostArgs {
     disk_path: String,
     initrd_path: Option<String>,
     seed_image_path: Option<String>,
+    serial_log_path: Option<String>,
     cpu_count: u32,
     memory_bytes: u64,
     disk_bytes: u64,
@@ -29,6 +30,7 @@ impl VmhostArgs {
             .map_err(|_| anyhow!("Missing TINYBRIDGE_DISK_PATH"))?;
         let initrd_path = std::env::var("TINYBRIDGE_INITRD_PATH").ok();
         let seed_image_path = std::env::var("TINYBRIDGE_SEED_IMAGE_PATH").ok();
+        let serial_log_path = std::env::var("TINYBRIDGE_SERIAL_LOG_PATH").ok();
         let cpu_count: u32 = std::env::var("TINYBRIDGE_CPU_COUNT")
             .unwrap_or_else(|_| "2".to_string())
             .parse()?;
@@ -51,6 +53,7 @@ impl VmhostArgs {
             disk_path,
             initrd_path,
             seed_image_path,
+            serial_log_path,
             cpu_count,
             memory_bytes,
             disk_bytes,
@@ -147,6 +150,10 @@ async fn async_main(args: VmhostArgs) -> Result<()> {
     }
     if let Some(seed_image_path) = args.seed_image_path.clone() {
         vm_config = vm_config.with_seed_image(seed_image_path);
+    }
+    // Attaches the console that `console=hvc0` above refers to.
+    if let Some(serial_log_path) = args.serial_log_path.clone() {
+        vm_config = vm_config.with_serial_log_path(serial_log_path);
     }
 
     // Initialize VM controller. This now attempts to create a real tinybridge_vz::VirtualMachine

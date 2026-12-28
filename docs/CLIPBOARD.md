@@ -1,6 +1,6 @@
 # Clipboard Bridging in TinyBridge
 
-TinyBridge automatically synchronizes your clipboard between macOS and the Linux environment, enabling seamless copy-paste operations across the operating system boundary.
+TinyBridge can synchronize your clipboard between macOS and the Linux environment, enabling seamless copy-paste operations across the operating system boundary.
 
 ## How It Works
 
@@ -48,21 +48,15 @@ TinyBridge automatically synchronizes your clipboard between macOS and the Linux
 
 ### Default Behavior
 
-Clipboard sync **starts automatically** when you start a VM:
+Clipboard sync is **off**. The Mac clipboard often holds passwords and other private
+text, so nothing is shared unless you turn it on for the daemon:
 
 ```bash
-$ tinybridge up
-Clipboard sync enabled for environment 'default'
-VM starting...
+$ TINYBRIDGE_CLIPBOARD_SYNC=1 tinybridged
 ```
 
-And stops when you stop the VM:
-
-```bash
-$ tinybridge down
-Stopping environment 'default'
-Clipboard sync disabled
-```
+It then applies to every VM that daemon starts, for as long as the VM runs. It connects
+only to the guest's own address, so it does not start if that address isn't known yet.
 
 ## Usage Examples
 
@@ -110,7 +104,7 @@ $ python process_data.py data.csv
 
 ## Configuration
 
-Clipboard sync is enabled by default with a 1-second polling interval. No configuration needed for most use cases.
+Set `TINYBRIDGE_CLIPBOARD_SYNC=1` in the daemon's environment to turn sync on. It polls once a second.
 
 ### Advanced: Custom Sync Interval
 

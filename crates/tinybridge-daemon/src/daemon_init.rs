@@ -72,18 +72,22 @@ async fn install_signal_handlers(shutdown: ShutdownCoordinator) -> Result<()> {
     let mut sigterm = signal(SignalKind::terminate())?;
     let shutdown_sigterm = shutdown.clone();
     tokio::spawn(async move {
-        sigterm.recv().await;
-        info!("Received SIGTERM, initiating graceful shutdown");
-        shutdown_sigterm.initiate_shutdown();
+        // Keep listening: a second signal means "don't wait for the guests".
+        while sigterm.recv().await.is_some() {
+            info!("Received SIGTERM, initiating graceful shutdown");
+            shutdown_sigterm.initiate_shutdown();
+        }
     });
 
     // Handle SIGINT (Ctrl-C)
     let mut sigint = signal(SignalKind::interrupt())?;
     let shutdown_sigint = shutdown.clone();
     tokio::spawn(async move {
-        sigint.recv().await;
-        info!("Received SIGINT, initiating graceful shutdown");
-        shutdown_sigint.initiate_shutdown();
+        // Keep listening: a second signal means "don't wait for the guests".
+        while sigint.recv().await.is_some() {
+            info!("Received SIGINT, initiating graceful shutdown");
+            shutdown_sigint.initiate_shutdown();
+        }
     });
 
     // Handle SIGHUP (reload config)

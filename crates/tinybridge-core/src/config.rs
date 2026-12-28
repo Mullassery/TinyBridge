@@ -31,6 +31,17 @@ impl TinyBridgeConfig {
             .join("TinyBridge")
     }
 
+    /// Boot assets (`kernel`, `disk.raw`, ...). Kept out of `~/Library/Caches`, which
+    /// macOS may empty when the disk is low on space.
+    pub fn assets_dir() -> PathBuf {
+        Self::data_dir().join("assets")
+    }
+
+    /// Per-environment state that has to outlive a stop, such as its own disk.
+    pub fn vms_dir() -> PathBuf {
+        Self::data_dir().join("vms")
+    }
+
     pub fn logs_dir() -> PathBuf {
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -64,8 +75,8 @@ impl Default for TinyBridgeConfig {
             socket_path: Self::socket_path(),
             data_dir: Self::data_dir(),
             log_level: "info".to_string(),
-            kernel_path: Self::cache_dir().join("assets/vmlinux"),
-            initrd_path: Self::cache_dir().join("assets/initrd"),
+            kernel_path: Self::assets_dir().join("vmlinux"),
+            initrd_path: Self::assets_dir().join("initrd"),
             default_resources: DefaultResources {
                 cpu: 2,
                 memory_gb: 4,

@@ -56,20 +56,24 @@ internal class VirtualMachineHost: NSObject, VZVirtualMachineDelegate, @unchecke
         }
     }
 
+    /// Ask the guest to shut down, like pressing the power button. The guest unmounts
+    /// its filesystems and powers itself off; `vm.state` becomes `.stopped` when it has.
+    /// A guest may ignore this, so callers must wait for `.stopped` and fall back to
+    /// `forceStop()` themselves.
     func stop() {
         Task { @MainActor [weak self] in
             guard let self = self else { return }
-            self.stopBootMonitor()
             do {
-                try await self.vm.stop()
+                try self.vm.requestStop()
                 self.lastError = nil
             } catch {
                 self.lastError = error.localizedDescription
-                NSLog("TinyBridgeVZBridge: VM stop failed: %@", error.localizedDescription)
+                NSLog("TinyBridgeVZBridge: VM stop request failed: %@", error.localizedDescription)
             }
         }
     }
 
+    /// Cut the power. The guest gets no chance to flush its disk.
     func forceStop() {
         Task { @MainActor [weak self] in
             guard let self = self else { return }
@@ -176,6 +180,7 @@ internal class VirtualMachineHost: NSObject, VZVirtualMachineDelegate, @unchecke
     nonisolated func guestDidStop(_ virtualMachine: VZVirtualMachine) {
         DispatchQueue.main.async { [weak self] in
             NSLog("TinyBridgeVZBridge: VM guest stopped")
+            self?.stopBootMonitor()
             self?.ipAddress = nil
         }
     }
