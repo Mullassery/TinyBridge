@@ -142,7 +142,7 @@ async fn main() -> Result<()> {
     tracing::info!("Socket: {:?}", socket);
 
     // Initialize daemon state (signal handlers, health checker, shutdown coordinator)
-    let _daemon_state = daemon_init::DaemonState::initialize().await?;
+    let daemon_state = daemon_init::DaemonState::initialize().await?;
 
-    daemon::run(socket).await
+    daemon::run(socket, daemon_state.shutdown_coordinator.clone()).await
 }

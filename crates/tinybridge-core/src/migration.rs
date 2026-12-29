@@ -13,6 +13,10 @@ pub fn migrate_legacy_layout() -> Result<()> {
 
     migrate_launchd_agent();
     migrate_data_directories()?;
+    move_assets_out_of_caches(
+        &TinyBridgeConfig::cache_dir().join("assets"),
+        &TinyBridgeConfig::assets_dir(),
+    )?;
 
     Ok(())
 }
@@ -105,15 +109,15 @@ fn migrate_data_directories() -> Result<()> {
         }
     }
 
-    // Migrate assets (downloadable → Caches)
+    // Migrate assets (includes the writable base disk → Application Support)
     let legacy_assets = Path::new(&legacy_dir).join("assets");
     if legacy_assets.exists() {
-        let new_assets = new_cache_dir.join("assets");
+        let new_assets = TinyBridgeConfig::assets_dir();
         if !new_assets.exists() {
             if let Err(e) = fs::rename(&legacy_assets, &new_assets) {
                 warn!("Failed to migrate assets dir: {}", e);
             } else {
-                debug!("Migrated assets to Caches");
+                debug!("Migrated assets to Application Support");
             }
         }
     }
@@ -122,4 +126,65 @@ fn migrate_data_directories() -> Result<()> {
     // Leave legacy_dir in place if migration was partial; user can manual cleanup
 
     Ok(())
+}
+
+/// Earlier versions kept boot assets, including the VM disk, in `~/Library/Caches`,
+/// which macOS is free to delete. Move each file that isn't already at the new
+/// location; never overwrite one that is.
+fn move_assets_out_of_caches(old: &Path, new: &Path) -> Result<()> {
+    if !old.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(new)?;
+
+    for entry in fs::read_dir(old)? {
+        let entry = entry?;
+        let target = new.join(entry.file_name());
+        if target.exists() {
+            warn!(
+                "Leaving {} in place: {} already exists",
+                entry.path().display(),
+                target.display()
+            );
+            continue;
+        }
+        fs::rename(entry.path(), &target)?;
+    }
+
+    // Only succeeds once empty, so anything left behind above is kept.
+    let _ = fs::remove_dir(old);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assets_move_out_of_caches_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::write(old.join("disk.raw"), "my data").unwrap();
+        fs::write(old.join("kernel"), "old kernel").unwrap();
+        fs::write(new.join("kernel"), "new kernel").unwrap();
+
+        move_assets_out_of_caches(&old, &new).unwrap();
+        move_assets_out_of_caches(&old, &new).unwrap(); // safe to repeat
+
+        let read = |p: &Path| fs::read_to_string(p).unwrap();
+        assert_eq!(read(&new.join("disk.raw")), "my data");
+        assert_eq!(read(&new.join("kernel")), "new kernel");
+        assert_eq!(read(&old.join("kernel")), "old kernel");
+        assert!(!old.join("disk.raw").exists());
+    }
+
+    #[test]
+    fn nothing_happens_without_old_assets() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("new");
+        move_assets_out_of_caches(&dir.path().join("old"), &new).unwrap();
+        assert!(!new.exists());
+    }
 }

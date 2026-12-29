@@ -6,6 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+/// The line that pulls TinyBridge's generated entries into `~/.ssh/config`.
+const INCLUDE_LINE: &str = "Include config.d/tinybridge-auto.conf";
+
 /// SSH config entry for an environment
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SshConfigEntry {
@@ -20,9 +23,13 @@ pub struct SshConfigEntry {
 
 impl SshConfigEntry {
     /// Generate SSH config block for this entry
+    ///
+    /// The key path is quoted because it normally contains a space
+    /// (`~/Library/Application Support/...`). Unquoted, `ssh` rejects the whole
+    /// config, which breaks every `ssh` command on the machine, not only this host.
     pub fn to_config_block(&self) -> String {
         let mut block = format!(
-            "Host {}\n  HostName {}\n  User {}\n  Port {}\n  IdentityFile {}\n",
+            "Host {}\n  HostName {}\n  User {}\n  Port {}\n  IdentityFile \"{}\"\n",
             self.alias,
             self.hostname,
             self.user,
@@ -63,7 +70,7 @@ impl SshConfigEntry {
                 "hostname" => hostname = parts[1].to_string(),
                 "user" => user = parts[1].to_string(),
                 "port" => port = parts[1].parse().unwrap_or(22),
-                "identityfile" => identity_file = PathBuf::from(parts[1]),
+                "identityfile" => identity_file = PathBuf::from(unquote(parts[1])),
                 "# tinybridge-env-id" => env_id_str = parts[1].to_string(),
                 _ => {
                     options.insert(parts[0].to_string(), parts[1].to_string());
@@ -88,6 +95,16 @@ impl SshConfigEntry {
             options,
         })
     }
+}
+
+/// Strips one pair of surrounding double quotes, if present. Files written before
+/// paths were quoted are still read correctly.
+fn unquote(value: &str) -> &str {
+    let value = value.trim();
+    value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(value)
 }
 
 /// Manages ~/.ssh/config entries
@@ -179,6 +196,21 @@ impl SshConfigManager {
         Ok(())
     }
 
+    /// Rewrites files left by versions that produced an invalid config (unquoted key
+    /// path) or put the `Include` where it only applied to the last `Host` block.
+    /// Does nothing if TinyBridge has never written an SSH config here.
+    pub fn repair_existing(&self) -> Result<()> {
+        if !self.tinybridge_config_path.exists() {
+            return Ok(());
+        }
+        let entries = self.load_entries()?;
+        self.save_entries(&entries)?;
+        if self.ssh_config_path.exists() {
+            self.ensure_include()?;
+        }
+        Ok(())
+    }
+
     // Private methods
 
     fn load_entries(&self) -> Result<HashMap<String, SshConfigEntry>> {
@@ -264,19 +296,23 @@ impl SshConfigManager {
             String::new()
         };
 
-        // Check if include is already present
-        let include_line = "Include config.d/tinybridge-auto.conf".to_string();
-        if config_content.contains(&include_line) {
+        // The Include has to come before any Host/Match line: ssh treats everything
+        // after one as part of that block, so an Include at the end of the file would
+        // only apply to whatever host happens to be last.
+        let is_include = |line: &str| line.trim() == INCLUDE_LINE;
+        let first_directive = config_content
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with('#'));
+        if first_directive.is_some_and(is_include) {
             return Ok(());
         }
 
-        // Append include directive
-        let mut new_content = config_content;
-        if !new_content.ends_with('\n') {
+        let mut new_content = format!("{INCLUDE_LINE}\n");
+        for line in config_content.lines().filter(|line| !is_include(line)) {
+            new_content.push_str(line);
             new_content.push('\n');
         }
-        new_content.push_str(&include_line);
-        new_content.push('\n');
 
         fs::write(&self.ssh_config_path, new_content)
             .map_err(|e| SshError::ConfigWriteError(e.to_string()))?;
@@ -326,5 +362,118 @@ mod tests {
 
         assert!(manager.add_entry(&entry).is_ok());
         assert!(manager.get_entry("myvm").is_ok());
+    }
+
+    fn entry_with_key(alias: &str, key: &Path) -> SshConfigEntry {
+        SshConfigEntry {
+            env_id: Uuid::new_v4(),
+            alias: alias.to_string(),
+            hostname: "192.168.64.2".to_string(),
+            user: "user".to_string(),
+            port: 22,
+            identity_file: key.to_path_buf(),
+            options: Default::default(),
+        }
+    }
+
+    /// `ssh -G` parses the config and prints the result without connecting.
+    fn ssh_resolves(config: &Path, host: &str) -> std::process::Output {
+        std::process::Command::new("ssh")
+            .args(["-G", "-F"])
+            .arg(config)
+            .arg(host)
+            .output()
+            .expect("ssh must be installed")
+    }
+
+    #[test]
+    fn real_ssh_accepts_a_key_path_containing_a_space() {
+        let dir = TempDir::new().unwrap();
+        let manager = SshConfigManager::new(dir.path().join(".ssh/config"));
+        let key = dir.path().join("Application Support/TinyBridge/id_ed25519");
+        manager.add_entry(&entry_with_key("myvm", &key)).unwrap();
+
+        // `-F` resolves a relative Include against ~/.ssh, so parse the generated file.
+        let out = ssh_resolves(&manager.tinybridge_config_path, "myvm");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            stdout.contains(&format!("identityfile {}", key.display())),
+            "{stdout}"
+        );
+        // Unrelated hosts must keep working too.
+        assert!(ssh_resolves(&manager.tinybridge_config_path, "github.com")
+            .status
+            .success());
+    }
+
+    #[test]
+    fn key_path_survives_repeated_save_and_load() {
+        let dir = TempDir::new().unwrap();
+        let manager = SshConfigManager::new(dir.path().join(".ssh/config"));
+        let key = dir.path().join("Application Support/id_ed25519");
+        manager.add_entry(&entry_with_key("a", &key)).unwrap();
+        manager.add_entry(&entry_with_key("b", &key)).unwrap();
+        manager.add_entry(&entry_with_key("c", &key)).unwrap();
+        assert_eq!(manager.get_entry("a").unwrap().unwrap().identity_file, key);
+    }
+
+    #[test]
+    fn include_goes_before_existing_hosts_and_is_added_once() {
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join(".ssh/config");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, "# mine\nHost work\n  User me\n").unwrap();
+        let manager = SshConfigManager::new(&config);
+        let key = dir.path().join("id");
+        manager.add_entry(&entry_with_key("a", &key)).unwrap();
+        manager.add_entry(&entry_with_key("b", &key)).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            format!("{INCLUDE_LINE}\n# mine\nHost work\n  User me\n")
+        );
+    }
+
+    #[test]
+    fn repair_fixes_files_written_by_older_versions() {
+        let dir = TempDir::new().unwrap();
+        let config = dir.path().join(".ssh/config");
+        let manager = SshConfigManager::new(&config);
+        fs::create_dir_all(manager.tinybridge_config_path.parent().unwrap()).unwrap();
+        fs::write(&config, format!("Host work\n  User me\n{INCLUDE_LINE}\n")).unwrap();
+        fs::write(
+            &manager.tinybridge_config_path,
+            "Host old\n  HostName 1.2.3.4\n  User user\n  Port 22\n  IdentityFile /a b/id\n\n",
+        )
+        .unwrap();
+        assert!(
+            !ssh_resolves(&manager.tinybridge_config_path, "github.com")
+                .status
+                .success(),
+            "the old format should be rejected, or this test proves nothing"
+        );
+
+        manager.repair_existing().unwrap();
+
+        assert!(ssh_resolves(&manager.tinybridge_config_path, "github.com")
+            .status
+            .success());
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            format!("{INCLUDE_LINE}\nHost work\n  User me\n")
+        );
+    }
+
+    #[test]
+    fn repair_creates_nothing_when_there_is_no_tinybridge_config() {
+        let dir = TempDir::new().unwrap();
+        let manager = SshConfigManager::new(dir.path().join(".ssh/config"));
+        manager.repair_existing().unwrap();
+        assert!(!dir.path().join(".ssh").exists());
     }
 }

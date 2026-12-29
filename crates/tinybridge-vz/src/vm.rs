@@ -200,6 +200,8 @@ impl VirtualMachine {
         Ok(())
     }
 
+    /// Asks the guest to shut down. Success means the request was sent, not that the VM
+    /// has stopped: poll `status()`, and use `force_stop()` if the guest never does.
     pub fn stop(&self) -> Result<()> {
         let result = unsafe { tb_vm_stop(self.vm as *mut _) };
         if result != 0 {
@@ -208,6 +210,7 @@ impl VirtualMachine {
         Ok(())
     }
 
+    /// Powers the VM off immediately. Unsaved guest data can be lost.
     pub fn force_stop(&self) -> Result<()> {
         let result = unsafe { tb_vm_force_stop(self.vm as *mut _) };
         if result != 0 {

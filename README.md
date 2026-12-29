@@ -65,7 +65,7 @@ TinyBridge is a real Linux virtual machine runtime for macOS: a genuine Rust →
 
 | Area | Tested | How | Not tested |
 |---|---|---|---|
-| Commands, settings, state, templates | **Well** | 632 Rust tests | No known gap |
+| Commands, settings, state, templates | **Well** | 652 Rust tests | No known gap |
 | Background service | **Partly** | Rust tests with a stand-in for the virtual machine | Long use, many machines |
 | Snapshots, DNS, port forwarding, devices | **Partly** | Rust tests of the logic | With a running machine |
 | Starting a real Linux machine | **No** | One test, which is always skipped: it needs a signed program and system images | Start, sign in, stop |
@@ -104,7 +104,7 @@ codesign --force --sign - \
 
 ### Guest assets
 
-You must place `kernel`, `initrd`, `disk.raw` (and optionally a cloud-init `seed.iso`) under `dirs::cache_dir()/TinyBridge/assets/`. See [docs/BUILD_ASSETS_GUIDE.md](docs/BUILD_ASSETS_GUIDE.md) for building these; the verified path extracts the matching kernel+initrd from a real Ubuntu cloud image's own `/boot`. `cargo test --workspace` needs `DYLD_LIBRARY_PATH=target/swift-libs` (absolute path) so the `tinybridge-vz` test binaries find the Swift dylib — see `ci.yml` for the exact CI invocation.
+You must place `kernel`, `initrd`, `disk.raw` (and optionally a cloud-init `seed.iso`) under `~/Library/Application Support/TinyBridge/assets/`. (Files in the earlier location, `~/Library/Caches/TinyBridge/assets/`, are moved there when the daemon starts.) `disk.raw` is a base image: each environment gets its own copy in `~/Library/Application Support/TinyBridge/vms/<name>/`, next to its `console.log`. See [docs/BUILD_ASSETS_GUIDE.md](docs/BUILD_ASSETS_GUIDE.md) for building these; the verified path extracts the matching kernel+initrd from a real Ubuntu cloud image's own `/boot`. `cargo test --workspace` needs `DYLD_LIBRARY_PATH=target/swift-libs` (absolute path) so the `tinybridge-vz` test binaries find the Swift dylib — see `ci.yml` for the exact CI invocation.
 
 ## Quick start
 
@@ -149,7 +149,7 @@ Run `tinybridge --help` or `tinybridge <command> --help` for current usage — t
 
 - [docs/README.md](docs/README.md) — documentation index with per-doc accuracy notes
 - [docs/BUILD_ASSETS_GUIDE.md](docs/BUILD_ASSETS_GUIDE.md) — building guest kernel/rootfs assets
-- [docs/CLIPBOARD.md](docs/CLIPBOARD.md) — macOS↔Linux clipboard bridge (unverified end-to-end until host→guest SSH works)
+- [docs/CLIPBOARD.md](docs/CLIPBOARD.md) — macOS↔Linux clipboard bridge (off by default; unverified end-to-end until host→guest SSH works)
 - [docs/DDS_CLI_REFERENCE.md](docs/DDS_CLI_REFERENCE.md) — `tinybridge dds` command reference
 - [docs/SWIFT_VZ_BUILD.md](docs/SWIFT_VZ_BUILD.md) — building the Swift Virtualization.framework bridge
 - [docs/internal/ROADMAP_HONEST.md](docs/internal/ROADMAP_HONEST.md) — what's built, verified, broken, or deferred

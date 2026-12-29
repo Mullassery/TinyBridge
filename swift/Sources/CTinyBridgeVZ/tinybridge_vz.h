@@ -83,7 +83,10 @@ typedef struct {
 
 TBVirtualMachine *tb_vm_create(const TBVMConfig *config);
 int tb_vm_start(TBVirtualMachine *vm);
+// Asks the guest to shut down and returns immediately. The guest may take a while or
+// ignore it: poll tb_vm_get_status for TB_VM_STATE_STOPPED.
 int tb_vm_stop(TBVirtualMachine *vm);
+// Powers the VM off without giving the guest a chance to flush its disk.
 int tb_vm_force_stop(TBVirtualMachine *vm);
 void tb_vm_destroy(TBVirtualMachine *vm);
 

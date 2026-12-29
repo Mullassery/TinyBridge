@@ -2,7 +2,7 @@ use anyhow::{anyhow, Result};
 use chrono::Utc;
 use serde_json::json;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::RwLock;
@@ -17,7 +17,56 @@ use tinybridge_ssh::{KeyType, SshConfigEntry, SshConfigManager, SshKeyManager};
 
 use crate::boot_tiers::BootTierConfig;
 use crate::clipboard_sync::ClipboardSyncManager;
-use crate::vz::{VmBootAssets, VmManager};
+use crate::vz::{StopOutcome, VmBootAssets, VmManager, STOP_GRACE};
+
+/// Set to `1` to share the clipboard with guests. Off by default: the Mac clipboard often
+/// holds passwords, so it must never leave the host unless the user asked for that.
+const CLIPBOARD_SYNC_ENV: &str = "TINYBRIDGE_CLIPBOARD_SYNC";
+
+fn clipboard_sync_requested(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "true"))
+}
+
+/// Environment names become file names, a socket name and an SSH host alias.
+fn validate_env_name(name: &str) -> Result<()> {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    if name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name.len() <= 63
+        && name.chars().all(allowed)
+    {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "invalid environment name {name:?}: use up to 63 letters, digits, '-', '_' or '.', \
+         starting with a letter or digit"
+    ))
+}
+
+/// Returns the environment's own disk, creating it from `base` the first time. On APFS
+/// the copy is a clone: instant, and it only takes space for what the guest changes.
+fn ensure_env_disk(vms_dir: &Path, env_name: &str, base: &Path) -> Result<PathBuf> {
+    let dir = vms_dir.join(env_name);
+    let disk = dir.join("disk.raw");
+    if disk.is_file() {
+        return Ok(disk);
+    }
+    std::fs::create_dir_all(&dir)?;
+    // Copy under a temporary name, so an interrupted copy is never mistaken for a disk.
+    let partial = dir.join("disk.raw.partial");
+    let _ = std::fs::remove_file(&partial);
+    std::fs::copy(base, &partial).map_err(|e| {
+        anyhow!(
+            "could not create a disk for '{env_name}' from {}: {e}",
+            base.display()
+        )
+    })?;
+    // A read-only base must not make the environment's disk read-only.
+    let mut permissions = std::fs::metadata(&partial)?.permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o600);
+    std::fs::set_permissions(&partial, permissions)?;
+    std::fs::rename(&partial, &disk)?;
+    Ok(disk)
+}
 
 #[derive(Debug, Clone)]
 struct ShellSession {
@@ -34,13 +83,16 @@ pub struct EnvironmentManager {
     ssh_config_manager: SshConfigManager,
     clipboard_sync_manager: ClipboardSyncManager,
     assets_dir: PathBuf,
+    vms_dir: PathBuf,
+    dds_dir: PathBuf,
+    clipboard_sync: bool,
     boot_tiers: BootTierConfig,
 }
 
 impl EnvironmentManager {
     pub fn new() -> Self {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        let assets_dir = TinyBridgeConfig::cache_dir().join("assets");
+        let assets_dir = TinyBridgeConfig::assets_dir();
         let keys_dir = TinyBridgeConfig::data_dir().join("keys");
         let ssh_config_path = home.join(".ssh/config");
 
@@ -52,15 +104,51 @@ impl EnvironmentManager {
             ssh_config_manager: SshConfigManager::new(&ssh_config_path),
             clipboard_sync_manager: ClipboardSyncManager::new(),
             assets_dir,
+            vms_dir: TinyBridgeConfig::vms_dir(),
+            dds_dir: TinyBridgeConfig::data_dir().join("dds"),
+            clipboard_sync: clipboard_sync_requested(
+                std::env::var(CLIPBOARD_SYNC_ENV).ok().as_deref(),
+            ),
             boot_tiers: BootTierConfig::default(),
         }
     }
 
+    /// Everything under `root`, so tests never touch the developer's real `~/.ssh`,
+    /// keys or VMs.
     #[cfg(test)]
-    fn with_assets_dir(assets_dir: PathBuf) -> Self {
-        let mut manager = Self::new();
-        manager.assets_dir = assets_dir;
-        manager
+    fn for_test(root: &Path, vmhost_program: PathBuf) -> Self {
+        EnvironmentManager {
+            environments: HashMap::new(),
+            shell_sessions: Arc::new(RwLock::new(HashMap::new())),
+            vm_manager: VmManager::for_test(vmhost_program, root.join("s")),
+            ssh_key_manager: SshKeyManager::new(root.join("keys")),
+            ssh_config_manager: SshConfigManager::new(root.join(".ssh/config")),
+            clipboard_sync_manager: ClipboardSyncManager::new(),
+            assets_dir: root.join("assets"),
+            vms_dir: root.join("vms"),
+            dds_dir: root.join("dds"),
+            clipboard_sync: false,
+            boot_tiers: BootTierConfig::default(),
+        }
+    }
+
+    /// Fix SSH config files that earlier versions wrote incorrectly.
+    pub fn repair_ssh_config(&self) {
+        if let Err(e) = self.ssh_config_manager.repair_existing() {
+            tracing::warn!("Could not repair the existing SSH config: {}", e);
+        }
+    }
+
+    /// Shut down every VM before the daemon exits. A daemon doesn't remember its VMs
+    /// across restarts, so any left running could no longer be managed.
+    pub async fn stop_all(&mut self, grace: std::time::Duration) {
+        self.clipboard_sync_manager.stop_all().await;
+        self.vm_manager.stop_all(grace).await;
+    }
+
+    /// Cut the power on every VM, for a second shutdown signal.
+    pub async fn force_stop_all(&mut self) {
+        self.vm_manager.force_stop_all().await;
     }
 
     #[instrument(skip(self), fields(env_name = %name.as_ref().unwrap_or(&"default".to_string())))]
@@ -73,6 +161,17 @@ impl EnvironmentManager {
         let env_name = name.unwrap_or_else(|| "default".to_string());
 
         tracing::debug!("Environment up requested");
+        validate_env_name(&env_name)?;
+        // The default macOS filesystem ignores case, so these would share a disk and socket.
+        if let Some(other) = self
+            .environments
+            .keys()
+            .find(|other| **other != env_name && other.eq_ignore_ascii_case(&env_name))
+        {
+            return Err(anyhow!(
+                "an environment named '{other}' already exists; names must differ by more than case"
+            ));
+        }
 
         if self.environments.contains_key(&env_name) {
             let existing = &self.environments[&env_name];
@@ -81,7 +180,12 @@ impl EnvironmentManager {
             }
         }
 
-        let env_id = Uuid::new_v4();
+        // Starting an environment again keeps its ID: the VM host process is tracked by
+        // it, so a new one here would leave `down` looking for a process that isn't there.
+        let env_id = self
+            .environments
+            .get(&env_name)
+            .map_or_else(Uuid::new_v4, |env| env.id);
         let resources = tinybridge_core::Resources {
             cpu: 2,
             memory_bytes: 4 * 1024_u64.pow(3),
@@ -95,7 +199,7 @@ impl EnvironmentManager {
         // files are produced today; there is no automated download/extraction pipeline
         // yet, so populating `self.assets_dir` is still a manual, documented step).
         let kernel_path = self.assets_dir.join("kernel");
-        let disk_path = self.assets_dir.join("disk.raw");
+        let base_disk_path = self.assets_dir.join("disk.raw");
         let initrd_path = self.assets_dir.join("initrd");
         let seed_image_path = self.assets_dir.join("seed.iso");
 
@@ -104,7 +208,7 @@ impl EnvironmentManager {
         // then failed deep inside Virtualization.framework with an opaque VZErrorDomain
         // error that gave no hint the real problem was "no boot assets were ever placed
         // here."
-        if !kernel_path.is_file() || !disk_path.is_file() {
+        if !kernel_path.is_file() || !base_disk_path.is_file() {
             return Err(anyhow!(
                 "missing boot assets in {}: need at least `kernel` and `disk.raw` (see \
                  README.md's \"The actual fix\" section for how to produce them from a \
@@ -114,7 +218,16 @@ impl EnvironmentManager {
             ));
         }
 
+        // Two VMs writing to one disk image corrupt it, so each gets its own copy and the
+        // base image is only ever read.
+        let disk_path = ensure_env_disk(&self.vms_dir, &env_name, &base_disk_path)?;
+
+        // Start each boot with an empty console log.
+        let console_log_path = disk_path.with_file_name("console.log");
+        std::fs::File::create(&console_log_path)?;
+
         let boot_assets = VmBootAssets {
+            console_log_path: console_log_path.to_string_lossy().to_string(),
             kernel_path: kernel_path.to_string_lossy().to_string(),
             disk_path: disk_path.to_string_lossy().to_string(),
             initrd_path: initrd_path
@@ -166,6 +279,7 @@ impl EnvironmentManager {
         // failure (missing entitlement, framework unavailable, invalid image, ...)
         // propagates from here rather than being swallowed.
         if let Err(e) = self.vm_manager.start_vm(env_id).await {
+            self.discard_failed_vm(env_id).await;
             // Without this, a failure here leaves the environment permanently stuck in
             // Starting (set above) -- not Running, so `down`/`destroy` refuse to touch it
             // (they require is_running()), and not terminal either (only Stopped/Error
@@ -212,6 +326,7 @@ impl EnvironmentManager {
                             .and_then(|e| e.as_str())
                             .unwrap_or("VM entered an error state")
                             .to_string();
+                        self.discard_failed_vm(env_id).await;
                         if let Some(env) = self.environments.get_mut(&env_name) {
                             env.status = EnvironmentStatus::Error {
                                 message: message.clone(),
@@ -227,6 +342,7 @@ impl EnvironmentManager {
         }
 
         if !reached_running {
+            self.discard_failed_vm(env_id).await;
             let message = format!(
                 "VM did not reach Running state within {}ms (last status: {})",
                 POLL_ATTEMPTS as u64 * POLL_INTERVAL_MS,
@@ -352,10 +468,18 @@ impl EnvironmentManager {
             env.shell_capable = dds_configured;
         }
 
-        // Start clipboard sync for this environment
-        self.clipboard_sync_manager
-            .start_sync(env_id, "127.0.0.1".to_string(), 2222, "user".to_string())
-            .await;
+        // Only when asked for, and only to this guest's own address: anything else that
+        // accepted the connection would be handed the Mac's clipboard.
+        if self.clipboard_sync {
+            match &real_ip_address {
+                Some(ip) => {
+                    self.clipboard_sync_manager
+                        .start_sync(env_id, ip.clone(), 22, "user".to_string())
+                        .await
+                }
+                None => tracing::warn!("Guest IP not yet resolved; clipboard sync not started"),
+            }
+        }
 
         // Record boot time metric (exported to OTel)
         crate::otel::record_boot_time(&env_name, boot_duration_ms, "success");
@@ -426,15 +550,31 @@ impl EnvironmentManager {
         }
 
         // Stop the actual VM
-        if force {
+        let stopped = if force {
             tracing::info!("Force stopping environment");
-            self.vm_manager.force_stop_vm(env_id).await?;
+            self.vm_manager
+                .force_stop_vm(env_id)
+                .await
+                .map(|()| StopOutcome::Forced)
         } else {
             tracing::info!("Gracefully stopping environment");
-            self.vm_manager.stop_vm(env_id).await?;
+            self.vm_manager.stop_vm(env_id, STOP_GRACE).await
+        };
+        match stopped {
+            Ok(StopOutcome::Forced) if !force => {
+                tracing::warn!("Guest did not shut down in time; its power was cut");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                // Leave a state that `down --force` and `up` can act on.
+                if let Some(env) = self.environments.get_mut(&env_name) {
+                    env.status = EnvironmentStatus::Error {
+                        message: e.to_string(),
+                    };
+                }
+                return Err(anyhow!("could not stop environment: {e}"));
+            }
         }
-
-        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
 
         // Mark as stopped
         if let Some(env) = self.environments.get_mut(&env_name) {
@@ -443,9 +583,6 @@ impl EnvironmentManager {
             env.ip_address = None;
         }
 
-        // Clean up VM handle
-        self.vm_manager.destroy_vm(env_id)?;
-
         tracing::info!("Environment down complete");
 
         let environment = &self.environments[&env_name];
@@ -453,6 +590,14 @@ impl EnvironmentManager {
             name: environment.name.clone(),
             status: "stopped".to_string(),
         })?)
+    }
+
+    /// End the VM host of a launch that failed. Left running, it would hold the disk and
+    /// make the next `up` for this environment fail too.
+    async fn discard_failed_vm(&mut self, env_id: Uuid) {
+        if let Err(e) = self.vm_manager.force_stop_vm(env_id).await {
+            tracing::warn!("Could not clean up after a failed start: {}", e);
+        }
     }
 
     pub fn status(&self, name: Option<String>) -> Result<serde_json::Value> {
@@ -552,7 +697,7 @@ impl EnvironmentManager {
             env_name
         );
 
-        let dds_dir = TinyBridgeConfig::data_dir().join("dds").join(env_name);
+        let dds_dir = self.dds_dir.join(env_name);
         std::fs::create_dir_all(&dds_dir)?;
 
         let dds_config_path = dds_dir.join("dds_config.yaml");
@@ -823,7 +968,8 @@ mod tests {
     #[tokio::test]
     async fn up_fails_fast_with_actionable_error_when_boot_assets_are_missing() {
         let empty_dir = tempfile::tempdir().unwrap();
-        let mut manager = EnvironmentManager::with_assets_dir(empty_dir.path().to_path_buf());
+        let mut manager =
+            EnvironmentManager::for_test(empty_dir.path(), "/nonexistent/vmhost".into());
 
         let err = manager
             .up(Some("test-env".to_string()), None)
@@ -845,17 +991,13 @@ mod tests {
 
     #[tokio::test]
     async fn up_passes_asset_validation_once_required_files_exist() {
-        let assets_dir = tempfile::tempdir().unwrap();
-        std::fs::write(assets_dir.path().join("kernel"), b"fake-kernel").unwrap();
-        std::fs::write(assets_dir.path().join("disk.raw"), b"fake-disk").unwrap();
-        let mut manager = EnvironmentManager::with_assets_dir(assets_dir.path().to_path_buf());
+        let root = root_with_assets();
+        let mut manager = EnvironmentManager::for_test(root.path(), "/nonexistent/vmhost".into());
 
         let err = manager
             .up(Some("test-env".to_string()), None)
             .await
-            .expect_err(
-                "up() still fails - there's no real tinybridge-vmhost binary in a test PATH",
-            );
+            .expect_err("up() still fails - there's no tinybridge-vmhost at that path");
 
         // The point of this test: it must fail for a *different* reason than missing
         // assets (spawning tinybridge-vmhost, which isn't installed in the test
@@ -874,7 +1016,7 @@ mod tests {
     ///
     /// Requires (not available in CI, hence `#[ignore]`):
     /// - `kernel`, `disk.raw`, `initrd` present under the real
-    ///   `dirs::cache_dir()/TinyBridge/assets` (see README's "The actual fix" for how to
+    ///   `dirs::data_dir()/TinyBridge/assets` (see README's "The actual fix" for how to
     ///   produce them from a real Ubuntu cloud image; `seed.iso` is optional - this test
     ///   only checks the hypervisor reaches `Running`, not a full guest login).
     /// - A `tinybridge-vmhost` binary on `PATH`, codesigned with
@@ -902,5 +1044,215 @@ mod tests {
             "expected a running status, got: {up_value}"
         );
         down_result.expect("down(force=true) should always succeed as cleanup");
+    }
+
+    fn root_with_assets() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let assets = root.path().join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.join("kernel"), b"fake-kernel").unwrap();
+        std::fs::write(assets.join("disk.raw"), b"base").unwrap();
+        root
+    }
+
+    /// A manager whose VM hosts are `tests/fake-vmhost.py`: real processes with the real
+    /// socket protocol, but no VM behind them.
+    fn manager_with_fake_vmhost(root: &Path) -> EnvironmentManager {
+        use std::os::unix::fs::PermissionsExt;
+        let program = root.join("vmhost");
+        let script = format!(
+            "#!/bin/sh\nFAKE_VMHOST_DIR='{}' exec python3 -I '{}/tests/fake-vmhost.py'\n",
+            root.join("s").display(),
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        EnvironmentManager::for_test(root, program)
+    }
+
+    /// `(pid, event, disk)` for everything the fake VM hosts recorded.
+    fn events(root: &Path) -> Vec<(i32, String, String)> {
+        std::fs::read_to_string(root.join("s/events.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let mut parts = line.splitn(3, ' ').map(str::to_string);
+                let mut next = || parts.next().unwrap_or_default();
+                (next().parse().unwrap(), next(), next())
+            })
+            .collect()
+    }
+
+    fn running(root: &Path) -> Vec<i32> {
+        events(root)
+            .into_iter()
+            .filter(|(pid, event, _)| event == "spawn" && unsafe { libc::kill(*pid, 0) } == 0)
+            .map(|(pid, _, _)| pid)
+            .collect()
+    }
+
+    fn env(name: &str) -> Option<String> {
+        Some(name.to_string())
+    }
+
+    #[tokio::test]
+    async fn an_environment_can_be_stopped_and_started_repeatedly() {
+        let root = root_with_assets();
+        let mut manager = manager_with_fake_vmhost(root.path());
+
+        for round in 1..=3 {
+            manager.up(env("a"), None).await.unwrap();
+            assert_eq!(running(root.path()).len(), 1, "round {round}");
+            manager.down(env("a"), false).await.unwrap();
+            assert!(running(root.path()).is_empty(), "round {round}");
+            assert!(matches!(
+                manager.environments["a"].status,
+                EnvironmentStatus::Stopped
+            ));
+        }
+
+        let asked = events(root.path());
+        assert_eq!(asked.iter().filter(|e| e.1 == "stop-requested").count(), 3);
+        assert_eq!(asked.iter().filter(|e| e.1 == "powered-off").count(), 3);
+    }
+
+    #[tokio::test]
+    async fn force_down_ends_the_vm_after_a_restart() {
+        let root = root_with_assets();
+        let mut manager = manager_with_fake_vmhost(root.path());
+        manager.up(env("a"), None).await.unwrap();
+        manager.down(env("a"), false).await.unwrap();
+        manager.up(env("a"), None).await.unwrap();
+        manager.down(env("a"), true).await.unwrap();
+        assert!(running(root.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_guest_that_ignores_the_request_is_powered_off() {
+        let root = root_with_assets();
+        let mut manager = manager_with_fake_vmhost(root.path());
+        manager.up(env("ignores-stop"), None).await.unwrap();
+        let id = manager.environments["ignores-stop"].id;
+
+        let outcome = manager
+            .vm_manager
+            .stop_vm(id, std::time::Duration::from_millis(500))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, StopOutcome::Forced);
+        assert!(running(root.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_request_is_repeated_for_a_guest_that_is_still_booting() {
+        let root = root_with_assets();
+        let mut manager = manager_with_fake_vmhost(root.path());
+        manager.up(env("misses-first-stop"), None).await.unwrap();
+        manager.down(env("misses-first-stop"), false).await.unwrap();
+        assert!(events(root.path()).iter().any(|e| e.1 == "powered-off"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_leaves_nothing_running() {
+        let root = root_with_assets();
+        let mut manager = manager_with_fake_vmhost(root.path());
+        for _ in 0..2 {
+            let err = manager.up(env("fails-start"), None).await.unwrap_err();
+            assert!(err.to_string().contains("simulated failure"), "{err}");
+            assert!(running(root.path()).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_vm_left_by_a_crashed_daemon_is_shut_down_first() {
+        let root = root_with_assets();
+        let mut crashed = manager_with_fake_vmhost(root.path());
+        crashed.up(env("a"), None).await.unwrap();
+        let old = running(root.path());
+
+        let mut manager = manager_with_fake_vmhost(root.path());
+        manager.up(env("a"), None).await.unwrap();
+
+        // The old process is our own child here, so reap it before checking.
+        let old_id = crashed.environments["a"].id;
+        let _ = crashed.vm_manager.status_vm(old_id).await;
+        assert!(events(root.path())
+            .iter()
+            .any(|(pid, event, _)| *pid == old[0] && event == "powered-off"));
+        manager.down(env("a"), false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn each_environment_has_its_own_lasting_disk() {
+        let root = root_with_assets();
+        let mut manager = manager_with_fake_vmhost(root.path());
+        manager.up(env("a"), None).await.unwrap();
+        manager.up(env("b"), None).await.unwrap();
+
+        let disks: Vec<_> = events(root.path())
+            .into_iter()
+            .filter(|e| e.1 == "spawn")
+            .map(|e| PathBuf::from(e.2))
+            .collect();
+        let base = root.path().join("assets/disk.raw");
+        assert_ne!(disks[0], disks[1]);
+        assert!(!disks.contains(&base));
+
+        std::fs::write(&disks[0], b"written by guest a").unwrap();
+        assert_eq!(std::fs::read(&disks[1]).unwrap(), b"base");
+        assert_eq!(std::fs::read(&base).unwrap(), b"base");
+
+        manager.down(env("a"), false).await.unwrap();
+        manager.up(env("a"), None).await.unwrap();
+        assert_eq!(std::fs::read(&disks[0]).unwrap(), b"written by guest a");
+        // Without a console the guest never gets far enough to act on a stop request. The
+        // log covers the latest boot only.
+        let console = root.path().join("vms/a/console.log");
+        assert_eq!(std::fs::read(console).unwrap(), b"booting\n");
+        manager.force_stop_all().await;
+        assert!(running(root.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn clipboard_is_not_shared_unless_requested() {
+        let root = root_with_assets();
+        let mut manager = manager_with_fake_vmhost(root.path());
+        manager.up(env("a"), None).await.unwrap();
+        let id = manager.environments["a"].id;
+        assert!(!manager.clipboard_sync_manager.is_active(id).await);
+        manager.down(env("a"), true).await.unwrap();
+
+        assert!(!clipboard_sync_requested(None));
+        assert!(!clipboard_sync_requested(Some("")));
+        assert!(!clipboard_sync_requested(Some("0")));
+        assert!(clipboard_sync_requested(Some("1")));
+    }
+
+    #[tokio::test]
+    async fn unsafe_or_clashing_names_are_rejected() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "a/b",
+            "a b",
+            "a\nHost *",
+            "-x",
+            &"x".repeat(64),
+        ] {
+            assert!(validate_env_name(name).is_err(), "{name:?}");
+        }
+        for name in ["default", "my-vm_2.0", "A"] {
+            assert!(validate_env_name(name).is_ok(), "{name:?}");
+        }
+
+        let root = root_with_assets();
+        let mut manager = manager_with_fake_vmhost(root.path());
+        manager.up(env("dev"), None).await.unwrap();
+        assert!(manager.up(env("Dev"), None).await.is_err());
+        assert_eq!(running(root.path()).len(), 1);
+        manager.down(env("dev"), true).await.unwrap();
     }
 }
